@@ -37,6 +37,7 @@ git apply /compile-patch/gstreamer/0004-Reduce-logs-verbosity-in-webrtcbin-when-
 git apply /compile-patch/gstreamer/0005-rtmp2-rtmpclient-Close-the-connection-when-the-conne.patch
 git apply /compile-patch/gstreamer/0006-rtmp2src-Close-the-connection-when-starting-playback.patch
 git apply /compile-patch/gstreamer/0007-rtmp2sink-Close-the-connection-when-starting-publish.patch
+git apply /compile-patch/gstreamer/0008-compositor-add-squircle-borders-property-to-sinkpads.patch
 
 # This is needed for other plugins to be built properly
 ninja -C build install
