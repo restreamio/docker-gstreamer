@@ -1,0 +1,415 @@
+From 980a771972f7e1340bad15660c93f4a4f6746618 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lo=C3=AFc=20Le=20Page?= <llepage@igalia.com>
+Date: Mon, 7 Dec 2026 11:09:07 +0100
+Subject: [PATCH] compositor: add squircle-borders property to sinkpads
+
+---
+ .../gst/compositor/compositor.c               | 231 ++++++++++--------
+ .../gst/compositor/compositor.h               |   1 +
+ 2 files changed, 135 insertions(+), 97 deletions(-)
+
+diff --git a/subprojects/gst-plugins-base/gst/compositor/compositor.c b/subprojects/gst-plugins-base/gst/compositor/compositor.c
+index d01ff8b2fa..aa5eb3e319 100644
+--- a/subprojects/gst-plugins-base/gst/compositor/compositor.c
++++ b/subprojects/gst-plugins-base/gst/compositor/compositor.c
+@@ -55,6 +55,9 @@
+  *     one for the top-right corner, the third one for the bottom-right corner,
+  *     and the fourth one for the bottom-left corner
+  *   - all extra values in the array are just ignored
++ * * "squircle-borders": Whether the rounded corners are drawn as squircles
++ *   (superellipses with an exponent of 4) instead of circular arcs
++ *   (#gboolean, FALSE by default).
+  * * "box-shadow": The box shadow layers parameters for the picture. It has the
+  *   same effect as the corresponding CSS property. Each shadow layer type is
+  *   drawn in the same order as the one passed when setting the property. Each
+@@ -265,6 +268,7 @@ gst_compositor_sizing_policy_get_type (void)
+ #define DEFAULT_PAD_OPERATOR COMPOSITOR_OPERATOR_OVER
+ #define DEFAULT_PAD_SIZING_POLICY COMPOSITOR_SIZING_POLICY_NONE
+ #define DEFAULT_PAD_BORDER_RADIUS 0
++#define DEFAULT_PAD_SQUIRCLE_BORDERS FALSE
+ #define DEFAULT_PAD_BLUR_GLASS FALSE
+ #define DEFAULT_PAD_BLUR_GLASS_RADIUS 10
+ 
+@@ -279,6 +283,7 @@ enum
+   PROP_PAD_OPERATOR,
+   PROP_PAD_SIZING_POLICY,
+   PROP_PAD_BORDER_RADIUS,
++  PROP_PAD_SQUIRCLE_BORDERS,
+   PROP_PAD_BOX_SHADOW,
+   PROP_PAD_BLUR_GLASS,
+   PROP_PAD_BLUR_GLASS_RADIUS,
+@@ -375,6 +380,9 @@ gst_compositor_pad_get_property (GObject * object, guint prop_id,
+     case PROP_PAD_BLUR_GLASS_RADIUS:
+       g_value_set_uint (value, pad->blur_glass_radius);
+       break;
++    case PROP_PAD_SQUIRCLE_BORDERS:
++      g_value_set_boolean (value, pad->squircle_borders);
++      break;
+     default:
+       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+       break;
+@@ -545,6 +553,9 @@ gst_compositor_pad_set_property (GObject * object, guint prop_id,
+     case PROP_PAD_BLUR_GLASS_RADIUS:
+       pad->blur_glass_radius = g_value_get_uint (value);
+       break;
++    case PROP_PAD_SQUIRCLE_BORDERS:
++      pad->squircle_borders = g_value_get_boolean (value);
++      break;
+     default:
+       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+       break;
+@@ -1112,6 +1123,20 @@ gst_compositor_pad_class_init (GstCompositorPadClass * klass)
+               G_PARAM_STATIC_STRINGS),
+           G_PARAM_READWRITE | GST_PARAM_CONTROLLABLE | G_PARAM_STATIC_STRINGS));
+ 
++  /**
++   * GstCompositorPad:squircle-borders:
++   *
++   * Draw the rounded corners as squircles (superellipses with an exponent of
++   * 4) instead of circular arcs.
++   *
++   * Since: 1.30
++   */
++  g_object_class_install_property (gobject_class, PROP_PAD_SQUIRCLE_BORDERS,
++      g_param_spec_boolean ("squircle-borders", "Squircle Borders",
++          "Draw the rounded corners as squircles instead of circular arcs",
++          DEFAULT_PAD_SQUIRCLE_BORDERS,
++          G_PARAM_READWRITE | GST_PARAM_CONTROLLABLE | G_PARAM_STATIC_STRINGS));
++
+   /**
+    * GstCompositorPad:box-shadow:
+    *
+@@ -1198,6 +1223,7 @@ gst_compositor_pad_init (GstCompositorPad * compo_pad)
+       || compo_pad->border_radius.bottom_right > 0
+       || compo_pad->border_radius.bottom_left > 0);
+ 
++  compo_pad->squircle_borders = DEFAULT_PAD_SQUIRCLE_BORDERS;
+   compo_pad->blur_glass = DEFAULT_PAD_BLUR_GLASS;
+   compo_pad->blur_glass_radius = DEFAULT_PAD_BLUR_GLASS_RADIUS;
+ }
+@@ -2014,6 +2040,7 @@ typedef struct
+ 
+   gboolean has_rounded_corners;
+   guint border_radius[4];
++  gboolean squircle_borders;
+ 
+   BoxShadowFrame *box_shadows;
+   guint box_shadows_len;
+@@ -2036,6 +2063,7 @@ extract_composite_pad_info (GstCompositorPad * pad, CompositePadInfo * info)
+   memset (info, 0, sizeof (CompositePadInfo));
+   info->prepared_frame = prepared_frame;
+   info->pad = pad;
++  info->squircle_borders = pad->squircle_borders;
+   info->blur_glass = pad->blur_glass;
+   info->blur_glass_radius = pad->blur_glass_radius;
+   info->has_alpha = (pad->alpha != 1.0
+@@ -2227,9 +2255,73 @@ _draw_background (GstCompositor * comp, GstVideoFrame * outframe,
+   }
+ }
+ 
++/* Computes the signed Euclidean distance, in pixels, from the centre of pixel
++ * (x, y) to the squircle curve. The distance is negative inside the curve and
++ * positive outside.
++ *
++ * Returns FALSE if the pixel is not in the corner area.
++ *
++ * The curve is the superellipse dx^p + dy^p = curve_radius^p, with p = 2
++ * (circle) or p = 4 (squircle) when squircle_borders is TRUE.
++ *
++ * The norm N = (dx^p + dy^p)^(1/p) is only a true Euclidean distance for
++ * p = 2, so for p = 4 (N - curve_radius) is divided by the norm gradient length
++ * to get a first-order approximation of the Euclidean distance. Since the curve
++ * is contained in the [-curve_radius, curve_radius] box, the distance to this
++ * box is also a lower bound, which keeps the estimation accurate far from the
++ * curve. */
++static gboolean
++compute_rounded_corner_dist (guint x, guint y, guint width, guint height,
++    guint radius, gint corner_index, float curve_radius,
++    gboolean squircle_borders, float *dist)
++{
++  float dy;
++  if (corner_index < 2) {
++    // Top corners
++    dy = radius - (y + 0.5f);
++  } else {
++    // Bottom corners
++    dy = radius - (height - (y + 0.5f));
++  }
++
++  float dx;
++  if (corner_index % 2) {
++    // Right corners
++    dx = radius - (width - (x + 0.5f));
++  } else {
++    // Left corners
++    dx = radius - (x + 0.5f);
++  }
++
++  if (dx <= 0.f || dy <= 0.f) {
++    return FALSE;
++  }
++
++  float dx2 = dx * dx;
++  float dy2 = dy * dy;
++
++  if (!squircle_borders) {
++    // Circle (p = 2): the norm is the exact Euclidean distance to the centre
++    *dist = sqrtf (dx2 + dy2) - curve_radius;
++    return TRUE;
++  }
++  // Squircle (p = 4)
++  dx2 *= dx2;
++  dy2 *= dy2;
++  float dist4 = dx2 + dy2;
++  float norm = sqrtf (sqrtf (dist4));
++
++  // Gradient of N is ((dx / N)^3, (dy / N)^3)
++  float grad_len = sqrtf (dx2 * dx * dx + dy2 * dy * dy) / (norm * norm * norm);
++
++  *dist = MAX ((norm - curve_radius) / grad_len, MAX (dx, dy) - curve_radius);
++  return TRUE;
++}
++
+ static void
+ cut_off_rounded_corners (const GstVideoRectangle * visible_rect,
+-    const guint * border_radius, GstVideoFrame * frame)
++    const guint * border_radius, gboolean squircle_borders,
++    GstVideoFrame * frame)
+ {
+   gboolean use_16bits_per_component =
+       (GST_VIDEO_FRAME_COMP_DEPTH (frame, 3) == 16);
+@@ -2270,45 +2362,25 @@ cut_off_rounded_corners (const GstVideoRectangle * visible_rect,
+         last_col = MIN (radius, last_visible_col);
+       }
+ 
+-      guint radius2 = radius * radius;
+-
+       for (guint y = first_line; y <= last_line; ++y) {
+-        guint dy;
+-        if (i < 2) {
+-          // Top corners
+-          dy = radius - y;
+-        } else {
+-          // Bottom corners
+-          dy = radius - (frame->info.height - 1 - y);
+-        }
+-
+-        guint dy2 = dy * dy;
+         guint8 *line = alpha_data + y * line_stride;
+ 
+         for (guint x = first_col; x <= last_col; ++x) {
+-          guint dx;
+-          if (i % 2) {
+-            // Right corners
+-            dx = radius - (frame->info.width - 1 - x);
+-          } else {
+-            // Left corners
+-            dx = radius - x;
++          float dist;
++          if (!compute_rounded_corner_dist (x, y, frame->info.width,
++                  frame->info.height, radius, i, radius, squircle_borders,
++                  &dist)
++              || dist <= -0.5f) {
++            continue;
+           }
++          // Linear 1-pixel wide coverage ramp centred on the curve
++          float alpha_coeff = CLAMP (0.5f - dist, 0.f, 1.f);
+ 
+-          float dist = dx * dx + dy2;
+-
+-          if (dist >= radius2) {
+-            // The falloff function has a width of 2 pixels, so we add 1 pixel
+-            // to the distance to correctly center the arc rasterization.
+-            dist = sqrt (dist) - radius + 1;
+-            float coeff = CLAMP (1.f - dist * dist * dist / 8.f, 0.f, 1.f);
+-
+-            guint8 *component = line + x * alpha_comp_stride;
+-            if (use_16bits_per_component) {
+-              *(guint16 *) component *= coeff;
+-            } else {
+-              *component *= coeff;
+-            }
++          guint8 *component = line + x * alpha_comp_stride;
++          if (use_16bits_per_component) {
++            *(guint16 *) component *= alpha_coeff;
++          } else {
++            *component *= alpha_coeff;
+           }
+         }
+       }
+@@ -2316,47 +2388,10 @@ cut_off_rounded_corners (const GstVideoRectangle * visible_rect,
+   }
+ }
+ 
+-static float
+-compute_rounded_corner_square_dist (guint x, guint y, guint width, guint height,
+-    guint radius, gint corner_index)
+-{
+-  guint dy;
+-  if (corner_index < 2) {
+-    // Top corners
+-    if (y > radius) {
+-      return -1.f;
+-    }
+-    dy = radius - y;
+-  } else {
+-    // Bottom corners
+-    if (y < height - 1 - radius) {
+-      return -1.f;
+-    }
+-    dy = radius - (height - 1 - y);
+-  }
+-
+-  guint dx;
+-  if (corner_index % 2) {
+-    // Right corners
+-    if (x < width - 1 - radius) {
+-      return -1.f;
+-    }
+-    dx = radius - (width - 1 - x);
+-  } else {
+-    // Left corners
+-    if (x > radius) {
+-      return -1.f;
+-    }
+-    dx = radius - x;
+-  }
+-
+-  return dx * dx + dy * dy;
+-}
+-
+ static float
+ compute_box_shadow_alpha_coeff (guint x, guint y,
+     const BoxShadowFrame * shadow, float blur_coeff,
+-    const guint * border_radius)
++    const guint * border_radius, gboolean squircle_borders)
+ {
+   float alpha_coeff = 1.f;
+   guint blur_extent = shadow->shadow.blur << 1;
+@@ -2375,25 +2410,24 @@ compute_box_shadow_alpha_coeff (guint x, guint y,
+         }
+       }
+ 
+-      float dist =
+-          compute_rounded_corner_square_dist (x, y, shadow->dest_rect.w,
+-          shadow->dest_rect.h, radius, i);
+-      if (dist < 0.f) {
+-        continue;
+-      }
+-
++      float dist;
+       if (shadow->shadow.blur > 0) {
+         guint blur_start_radius = radius - blur_falloff_length;
+-        if (dist >= blur_start_radius * blur_start_radius) {
+-          dist = sqrt (dist) - blur_start_radius + 1;
++        if (compute_rounded_corner_dist (x, y, shadow->dest_rect.w,
++                shadow->dest_rect.h, radius, i, blur_start_radius,
++                squircle_borders, &dist)
++            && dist >= 0.f) {
++          // Shift by half a pixel to match the straight edges falloff, which
++          // is computed from the pixel indices and not the pixel centres
++          dist += 0.5f;
+           alpha_coeff *= exp (-dist * dist * dist / blur_coeff);
+           is_at_corner = TRUE;
+         }
+-      } else if (dist >= radius * radius) {
+-        // The falloff function has a width of 2 pixels, so we add 1 pixel
+-        // to the distance to correctly center the arc rasterization.
+-        dist = sqrt (dist) - radius + 1;
+-        alpha_coeff *= CLAMP (1.f - dist * dist * dist / 8.f, 0.f, 1.f);
++      } else if (compute_rounded_corner_dist (x, y, shadow->dest_rect.w,
++              shadow->dest_rect.h, radius, i, radius, squircle_borders, &dist)
++          && dist > -0.5f) {
++        // Linear 1-pixel wide coverage ramp centred on the curve
++        alpha_coeff *= CLAMP (0.5f - dist, 0.f, 1.f);
+         is_at_corner = TRUE;
+       }
+     }
+@@ -2467,7 +2501,7 @@ fill_shadow_frame (const GstVideoRectangle * visible_rect,
+ 
+       if (modify_alpha) {
+         float coeff = compute_box_shadow_alpha_coeff (x, y, shadow, blur_coeff,
+-            info->border_radius);
++            info->border_radius, info->squircle_borders);
+         *((guint8 *) pixel + alpha_comp_offset) *= coeff;
+       }
+     }
+@@ -2511,18 +2545,20 @@ format_supports_blur_glass (GstVideoFormat format)
+ 
+ static gboolean
+ is_dropped_by_rounded_corner (guint local_x, guint local_y,
+-    const GstVideoRectangle * dest_rect, const guint * border_radius)
++    const GstVideoRectangle * dest_rect, const guint * border_radius,
++    gboolean squircle_borders)
+ {
+   for (gint c = 0; c < 4; ++c) {
+     guint radius = border_radius[c];
+     if (radius == 0) {
+       continue;
+     }
+-
+-    float dist = compute_rounded_corner_square_dist (local_x, local_y,
+-        dest_rect->w, dest_rect->h, radius, c);
+-
+-    if (dist >= (float) radius * radius) {
++    // Only drop the pixels which are fully transparent in the picture, so that
++    // the anti-aliased edge pixels are blended over the blurred background
++    float dist;
++    if (compute_rounded_corner_dist (local_x, local_y, dest_rect->w,
++            dest_rect->h, radius, c, radius, squircle_borders, &dist)
++        && dist >= 0.5f) {
+       return TRUE;
+     }
+   }
+@@ -2534,7 +2570,7 @@ static void
+ blur_glass_background (CompositeTask * comp,
+     const GstVideoRectangle * visible_rect,
+     const GstVideoRectangle * dest_rect, const guint * border_radius,
+-    guint radius)
++    gboolean squircle_borders, guint radius)
+ {
+   GstVideoFrame *out_frame = comp->out_frame;
+ 
+@@ -2559,7 +2595,7 @@ blur_glass_background (CompositeTask * comp,
+       guint local_x = (guint) ((gint) x - dest_rect->x);
+ 
+       if (is_dropped_by_rounded_corner (local_x, local_y, dest_rect,
+-              border_radius)) {
++              border_radius, squircle_borders)) {
+         continue;
+       }
+ 
+@@ -2613,7 +2649,7 @@ blend_pads (CompositeTask * comp)
+     if (info->has_rounded_corners) {
+       if (has_visible_src_rect (&visible_src_rect, &dest_rect, comp)) {
+         cut_off_rounded_corners (&visible_src_rect, info->border_radius,
+-            info->prepared_frame);
++            info->squircle_borders, info->prepared_frame);
+       }
+     }
+     // Blur the composited background behind this pad (frosted-glass effect)
+@@ -2622,7 +2658,8 @@ blend_pads (CompositeTask * comp)
+         visible_src_rect.x += dest_rect.x;
+         visible_src_rect.y += dest_rect.y;
+         blur_glass_background (comp, &visible_src_rect, &dest_rect,
+-            info->border_radius, info->blur_glass_radius);
++            info->border_radius, info->squircle_borders,
++            info->blur_glass_radius);
+       }
+     }
+     // Compute and compose the box shadows
+diff --git a/subprojects/gst-plugins-base/gst/compositor/compositor.h b/subprojects/gst-plugins-base/gst/compositor/compositor.h
+index c78388484a..2be0864176 100644
+--- a/subprojects/gst-plugins-base/gst/compositor/compositor.h
++++ b/subprojects/gst-plugins-base/gst/compositor/compositor.h
+@@ -177,6 +177,7 @@ struct _GstCompositorPad
+     guint bottom_left;
+     gboolean has_rounded_corners;
+   } border_radius;
++  gboolean squircle_borders;
+   GArray *box_shadows;
+   gboolean blur_glass;
+   guint blur_glass_radius;
+-- 
+2.43.0
+
